@@ -1294,6 +1294,7 @@ fn monotonicity_command_scoped_path_rule_weakens_via_mixed_defaults() {
     assert_eq!(unwrap_relaxation(&violations[0]).2, PolicyDecision::Allow);
 }
 
+
 // ── 11. File-ops policy ──────────────────────────────────────────────────
 
 #[test]
