@@ -46,73 +46,85 @@ pub fn extract_git_c_path(words: &[Word]) -> Option<&Word> {
     None
 }
 
-/// Determine the effective working directory for each git command in a pipeline.
+/// Determine the working directory each top-level segment of a pipeline runs in.
 ///
-/// Tracks `cd <path>` segments that propagate through `&&` or `;` operators.
-/// Pipe, pipe-err, or, and background operators reset to session cwd since
-/// cd in those contexts runs in a subshell or on the failure path.
+/// Returns one entry per `pipeline.segments` element, in order. For a git
+/// segment with `-C <path>`, the entry is that path (resolved against the
+/// segment's cwd).
 ///
-/// Also handles `git -C <path>` by checking any git segment for a -C flag.
+/// Shell semantics modelled on the flattened segment list:
 ///
-/// Returns a list of effective CWDs — one for each git segment encountered.
-/// If no git segments exist, returns a single-element vec with the final
-/// tracked CWD (preserving the previous behavior for non-git pipelines).
-pub fn effective_cwd(pipeline: &ParsedPipeline, session_cwd: &str) -> Vec<String> {
+/// - `cd <dir>` changes the cwd for every later segment, whatever operator
+///   follows, unless the `cd` itself is a pipeline stage (`cd x | ...`) or
+///   is backgrounded (`cd x &`): those run in a subshell.
+/// - A literal `cd` target that is not an existing directory fails, so the
+///   cwd stays where it was (`dir_exists` decides; tests inject it).
+///   Targets containing an expansion (`$VAR`, `` `cmd` ``) are not
+///   statically known and keep the previous behaviour of resolving the
+///   literal text.
+/// - A pipe does not reset the cwd: `cd x && a | b; git ...` runs all of
+///   `a`, `b` and `git` in `x`.
+/// - The segment right after `||` runs only when the left side failed, so
+///   it runs in the cwd from *before* the left side. Segments after the
+///   `||` chain see the left side's result (`cd x || exit; git ...` runs
+///   `git` in `x`).
+pub fn segment_cwds(
+    pipeline: &ParsedPipeline,
+    session_cwd: &str,
+    dir_exists: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
     let mut cwd = session_cwd.to_string();
-    let mut git_cwds: Vec<String> = Vec::new();
+    // cwd before the previous segment ran: the cwd the right side of `||` sees.
+    let mut cwd_before_prev = session_cwd.to_string();
+    let mut out = Vec::with_capacity(pipeline.segments.len());
 
     for (i, seg) in pipeline.segments.iter().enumerate() {
+        let op_before = i.checked_sub(1).and_then(|j| pipeline.operators.get(j));
+        let op_after = pipeline.operators.get(i);
+        let is_pipe =
+            |op: Option<&Operator>| matches!(op, Some(Operator::Pipe | Operator::PipeErr));
+
+        let run_cwd = if matches!(op_before, Some(Operator::Or)) {
+            cwd_before_prev.clone()
+        } else {
+            cwd.clone()
+        };
+        let cwd_before_this = cwd.clone();
+
         let words = &seg.words;
-        if words.is_empty() {
-            // Only propagate cwd through && and ;
-            if i < pipeline.operators.len() {
-                match pipeline.operators[i] {
-                    Operator::And | Operator::Semi => {}
-                    _ => cwd = session_cwd.to_string(),
-                }
+        let base = if words.is_empty() {
+            String::new()
+        } else {
+            find_base_command(words)
+        };
+
+        let seg_cwd = if base == "git" {
+            match extract_git_c_path(words) {
+                Some(path) => resolve_path(path, &run_cwd),
+                None => run_cwd.clone(),
             }
-            continue;
-        }
+        } else {
+            run_cwd.clone()
+        };
+        out.push(seg_cwd);
 
-        let base = find_base_command(&seg.words);
-
-        if base == "cd" {
+        let in_subshell = is_pipe(op_before)
+            || is_pipe(op_after)
+            || matches!(op_after, Some(Operator::Background));
+        if base == "cd" && !in_subshell {
             if let Some(target) = extract_cd_target(words) {
-                cwd = resolve_path(target, &cwd);
-            }
-        }
-
-        if base == "git" {
-            let resolved = if let Some(path) = extract_git_c_path(words) {
-                if path.starts_with('/') {
-                    path.to_string()
-                } else {
-                    PathBuf::from(&cwd)
-                        .join(path.as_str())
-                        .to_string_lossy()
-                        .to_string()
+                let resolved = resolve_path(target, &run_cwd);
+                let dynamic = target.contains('$') || target.contains('`');
+                if dynamic || dir_exists(&resolved) {
+                    cwd = resolved;
                 }
-            } else {
-                cwd.clone()
-            };
-            git_cwds.push(resolved);
-        }
-
-        // Only propagate cwd through && and ;
-        if i < pipeline.operators.len() {
-            match pipeline.operators[i] {
-                Operator::And | Operator::Semi => {}
-                _ => cwd = session_cwd.to_string(),
             }
         }
+
+        cwd_before_prev = cwd_before_this;
     }
 
-    if git_cwds.is_empty() {
-        vec![cwd]
-    } else {
-        git_cwds.dedup();
-        git_cwds
-    }
+    out
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -23,6 +25,19 @@ enum Verdict {
 }
 
 fn evaluate(cmd: &str, session_cwd: &str, detect_jj: impl Fn(&Path) -> bool) -> Verdict {
+    evaluate_with(cmd, session_cwd, detect_jj, &|p| Path::new(p).is_dir())
+}
+
+/// Each top-level segment is checked only if the directory it runs in is
+/// jj-colocated. Substitutions inside a segment run in that segment's cwd.
+/// Structural substitutions (`for x in $(...)`) run before the segments, so
+/// they are checked if the session cwd or any segment cwd is jj.
+fn evaluate_with(
+    cmd: &str,
+    session_cwd: &str,
+    detect_jj: impl Fn(&Path) -> bool,
+    dir_exists: &dyn Fn(&str) -> bool,
+) -> Verdict {
     let pipeline = match parse_with_substitutions(cmd) {
         Ok(p) => p,
         Err(_) => {
@@ -35,8 +50,21 @@ fn evaluate(cmd: &str, session_cwd: &str, detect_jj: impl Fn(&Path) -> bool) -> 
         }
     };
 
-    let effective_cwds = crate::path::effective_cwd(&pipeline, session_cwd);
-    let any_jj = effective_cwds.iter().any(|cwd| detect_jj(Path::new(cwd)));
+    let cwds = crate::path::segment_cwds(&pipeline, session_cwd, dir_exists);
+
+    let cache: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    let is_jj = |cwd: &str| -> bool {
+        if let Some(&hit) = cache.borrow().get(cwd) {
+            return hit;
+        }
+        let v = detect_jj(Path::new(cwd));
+        cache.borrow_mut().insert(cwd.to_string(), v);
+        v
+    };
+
+    let seg_jj: Vec<bool> = cwds.iter().map(|c| is_jj(c)).collect();
+    let any_jj = is_jj(session_cwd) && !pipeline.structural_substitutions.is_empty()
+        || seg_jj.iter().any(|&j| j);
     if !any_jj {
         return Verdict::Allow;
     }
@@ -51,12 +79,29 @@ fn evaluate(cmd: &str, session_cwd: &str, detect_jj: impl Fn(&Path) -> bool) -> 
         );
     }
 
-    let blocked = pipeline.find_segment(&|seg| policy::check_segment(&seg.words));
+    let check = |seg: &agent_shell_parser::parse::ShellSegment| policy::check_segment(&seg.words);
 
-    match blocked {
-        Some(b) => Verdict::Block(b.to_string()),
-        None => Verdict::Allow,
+    for sub in &pipeline.structural_substitutions {
+        if let Some(b) = sub.pipeline.find_segment(&check) {
+            return Verdict::Block(b.to_string());
+        }
     }
+
+    for (seg, jj) in pipeline.segments.iter().zip(seg_jj) {
+        if !jj {
+            continue;
+        }
+        for sub in &seg.substitutions {
+            if let Some(b) = sub.pipeline.find_segment(&check) {
+                return Verdict::Block(b.to_string());
+            }
+        }
+        if let Some(b) = check(seg) {
+            return Verdict::Block(b.to_string());
+        }
+    }
+
+    Verdict::Allow
 }
 
 pub fn run() -> anyhow::Result<()> {

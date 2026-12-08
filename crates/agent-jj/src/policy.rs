@@ -192,6 +192,13 @@ static BLOCKED_EVAL: BlockedCommand = BlockedCommand {
     suggestion: "Write the command directly instead of wrapping it in eval.",
 };
 
+static BLOCKED_DYNAMIC_COMMAND: BlockedCommand = BlockedCommand {
+    command: "dynamic command",
+    reason: "the command name comes from a variable or substitution (e.g. `$cmd args`), \
+             so the guard cannot tell whether it runs git.",
+    suggestion: "Write the command name literally.",
+};
+
 static BLOCKED_SHELL_SPAWN: BlockedCommand = BlockedCommand {
     command: "shell -c",
     reason: "spawning a shell with -c executes code that cannot be statically analyzed.",
@@ -271,6 +278,27 @@ fn check_git_command(parsed: &ParsedCommand) -> Option<&'static BlockedCommand> 
     None
 }
 
+/// `NAME=value` with a valid shell identifier as NAME.
+fn is_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+        }
+        None => false,
+    }
+}
+
+/// True when the word in command position (after any `NAME=value`
+/// prefixes) is an expansion such as `$cmd`, `"$cmd"` or `$(which git)`.
+fn command_word_is_expansion(words: &[Word]) -> bool {
+    words
+        .iter()
+        .find(|w| !is_assignment(w))
+        .is_some_and(|w| w.is_expansion())
+}
+
 /// Check a tokenized command against jj-guard policy.
 ///
 /// Resolves indirection (wrappers, eval, etc.) then checks whether
@@ -278,6 +306,9 @@ fn check_git_command(parsed: &ParsedCommand) -> Option<&'static BlockedCommand> 
 pub fn check_segment(words: &[Word]) -> Option<&'static BlockedCommand> {
     match resolve_command(words) {
         ResolvedCommand::Unanalyzable(u) => match u.kind {
+            IndirectExecution::Eval if command_word_is_expansion(words) => {
+                Some(&BLOCKED_DYNAMIC_COMMAND)
+            }
             IndirectExecution::Eval => Some(&BLOCKED_EVAL),
             IndirectExecution::ShellSpawn => Some(&BLOCKED_SHELL_SPAWN),
             IndirectExecution::SourceScript => Some(&BLOCKED_SOURCE),

@@ -197,3 +197,15 @@ fn branch_suggestion_covers_list_create_delete() {
         "should cover delete"
     );
 }
+
+// --- Block messages for indirect execution ---
+
+#[rstest]
+#[case::literal_eval("eval \"git commit\"", "eval")]
+#[case::dynamic_var("$cmd args", "dynamic command")]
+#[case::dynamic_quoted_var("\"$p\" --version", "dynamic command")]
+#[case::dynamic_after_assignment("FOO=1 $cmd args", "dynamic command")]
+fn indirect_block_names(#[case] cmd: &str, #[case] expected: &str) {
+    let b = check_segment(&words(cmd)).expect("should be blocked");
+    assert_eq!(b.command, expected, "command: {cmd}");
+}
